@@ -203,6 +203,7 @@ Route::group(['middleware' => 'prevent-back-history'], function () {
             Route::post('max-capacity', [EnrolmentController::class, 'postMax'])->name('post-max');
             Route::get('export', [EnrolmentController::class, 'export'])->name('export');
             Route::get('{enrolment}/history', [EnrolmentController::class, 'history'])->name('history');
+            Route::get('{enrolment}/edit-data', [EnrolmentController::class, 'editData'])->name('edit-data');
             Route::patch('{enrolment}/source-data', [EnrolmentController::class, 'updateSourceData'])->name('source-data.update');
             Route::patch('{enrolment}/cancel', [EnrolmentController::class, 'cancel'])->name('cancel');
             Route::resource('/', EnrolmentController::class)->parameters(['' => 'enrolment']);

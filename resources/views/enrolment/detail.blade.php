@@ -249,6 +249,9 @@
     @endphp
 
     <section class="section enrolment-detail-page">
+        @if (session('success'))
+            <div class="alert alert-success">{{ session('success') }}</div>
+        @endif
         <div class="enrolment-hero card">
             <div class="card-body p-3 p-md-4">
                 <div class="d-flex flex-column flex-md-row justify-content-between gap-3 align-items-md-center">
@@ -266,6 +269,9 @@
                         </div>
                     </div>
                     <div class="d-flex flex-wrap gap-2 justify-content-md-end">
+                        @if (!$enrolment->isMerged())
+                            <a href="{{ route('enrolment.edit-data', $enrolment) }}" class="btn btn-sm btn-primary"><i class="fa fa-pencil me-1"></i> Edit Enrolment</a>
+                        @endif
                         @if (auth()->user()->role !== 'user' && $enrolment->canCreateDp())
                             <a href="{{ route('enrolment.dp.index', ['code' => $enrolment->code]) }}" class="btn btn-sm btn-warning"><i class="fa fa-money me-1"></i> Create DP Form</a>
                         @endif

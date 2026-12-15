@@ -4,9 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Exports\EnrolmentExport;
 use App\Exports\EnrolmentReportExport;
+use App\Models\AcademicYear;
 use App\Models\Branch;
 use App\Models\Enrolment;
 use App\Models\EnrolmentTransaction;
+use App\Models\Grade;
 use App\Services\BranchService;
 use App\Services\EnrolmentService;
 use App\Services\ProspectService;
@@ -465,6 +467,18 @@ class EnrolmentController extends Controller
         return view('enrolment.detail', ["title" => "Enrolment Detail", "enrolment" => $enrolment]);
     }
 
+    public function editData(Enrolment $enrolment)
+    {
+        abort_if($enrolment->isMerged(), 403, 'Merged enrolments are archived and cannot be edited.');
+
+        return view('enrolment.edit-data', [
+            'title' => 'Edit Enrolment',
+            'enrolment' => $enrolment,
+            'grades' => Grade::where('level_id', $enrolment->level_id)->orderBy('name')->get(),
+            'academicYears' => AcademicYear::orderByDesc('name')->get(),
+        ]);
+    }
+
     /**
      * Update the specified resource in storage.
      *
@@ -474,7 +488,93 @@ class EnrolmentController extends Controller
      */
     public function update(Request $request, Enrolment $enrolment)
     {
-        //
+        $validated = $request->validate([
+            'parent_name' => 'sometimes|required|string|max:255',
+            'email' => 'sometimes|required|email|max:255',
+            'phone_number' => 'sometimes|required|string|max:255',
+            'relationship' => 'sometimes|nullable|string|max:255',
+            'zipcode' => 'sometimes|nullable|string|max:255',
+            'address' => 'sometimes|nullable|string|max:255',
+            'child_name' => 'sometimes|required|string|max:255',
+            'child_nick_name' => 'sometimes|nullable|string|max:255',
+            'date_of_birth' => 'sometimes|nullable|date_format:Y-m-d',
+            'place_of_birth' => 'sometimes|nullable|string|max:255',
+            'current_school' => 'sometimes|nullable|string|max:255',
+            'child_sosmed' => 'sometimes|nullable|string|max:255',
+            'is_current_student' => 'sometimes|required|in:yes,no',
+            'student_branch' => 'sometimes|nullable|string|max:255',
+            'mhis_portal_username' => 'sometimes|nullable|string|max:255',
+            'already_visit' => 'sometimes|required|boolean',
+            'open_day_visited' => 'sometimes|required|boolean',
+            'knowledge_about_program' => 'sometimes|nullable|string|max:255',
+            'info_from' => 'sometimes|nullable|string|max:255',
+            'info_from_message' => 'sometimes|nullable|string|max:255',
+            'reason_for_enrolment' => 'sometimes|nullable|string|max:255',
+            'preferred_program' => 'sometimes|nullable|string|max:255',
+            'expectation_mhis_impact' => 'sometimes|nullable|string|max:255',
+            'trust_reason' => 'sometimes|nullable|string|max:255',
+            'recommender_name' => 'sometimes|nullable|string|max:255',
+            'recommender_phone' => 'sometimes|nullable|string|max:255',
+            'recommender_child_name' => 'sometimes|nullable|string|max:255',
+            'recommender_child_class' => 'sometimes|nullable|string|max:255',
+            'grade_id' => 'sometimes|required|integer',
+            'academic_year_id' => 'sometimes|required|integer|exists:academic_years,id',
+            'source_data' => 'sometimes|required|in:internal,external',
+        ]);
+
+        DB::transaction(function () use ($enrolment, $validated, $request) {
+            $enrolment = Enrolment::whereKey($enrolment->id)->lockForUpdate()->firstOrFail();
+            abort_if($enrolment->isMerged(), 403, 'Merged enrolments are archived and cannot be edited.');
+
+            $prospect = $enrolment->prospect()->lockForUpdate()->first();
+            if (!$prospect) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'prospect' => 'Enrolment tidak dapat diedit karena prospect terkait tidak ditemukan.',
+                ]);
+            }
+
+            if (isset($validated['grade_id']) && !Grade::whereKey($validated['grade_id'])
+                ->where('level_id', $enrolment->level_id)->exists()) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'grade_id' => 'Grade yang dipilih tidak sesuai dengan level enrolment.',
+                ]);
+            }
+            if (isset($validated['academic_year_id'])) {
+                $academicYear = AcademicYear::find($validated['academic_year_id']);
+                if (!$academicYear) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'academic_year_id' => 'Tahun ajaran yang dipilih tidak ditemukan.',
+                    ]);
+                }
+                $validated['academic_year'] = $academicYear->name;
+            }
+
+            $enrolment->fill($validated);
+            $changed = $enrolment->getDirty();
+            if (!$changed) {
+                return;
+            }
+
+            $sharedFields = [
+                'parent_name', 'email', 'phone_number', 'relationship', 'zipcode', 'address',
+                'child_name', 'date_of_birth', 'place_of_birth', 'current_school',
+            ];
+            $prospect->fill(array_intersect_key($validated, $changed, array_flip($sharedFields)));
+            $enrolment->save();
+            if ($prospect->isDirty()) {
+                $prospect->save();
+            }
+
+            foreach (array_chunk(array_keys($changed), 4) as $fields) {
+                $enrolment->activities()->create([
+                    'prospects_id' => $prospect->id,
+                    'note' => 'Enrolment updated by user #' . $request->user()->id . ': ' . implode(', ', $fields),
+                ]);
+            }
+        });
+
+        return redirect()->route('enrolment.edit', $enrolment)
+            ->with('success', 'Data enrolment berhasil diperbarui.');
     }
 
     /**
