@@ -8,6 +8,8 @@ use Google\Client;
 use Google\Service\Drive;
 use Google\Service\Sheets;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 
@@ -41,7 +43,22 @@ class UniformOrderGoogleSheetService
         return $master->google_sheet_url;
     }
 
-    public function syncNewOrder(UniformOrder $order): void
+    public function schedulePaymentSync(UniformOrder $order): void
+    {
+        $id = $order->id;
+        DB::afterCommit(function () use ($id) {
+            try {
+                $this->syncNewOrder(UniformOrder::findOrFail($id), true);
+            } catch (\Throwable $exception) {
+                Log::error('Automatic Uniform payment Google Sheets sync failed.', [
+                    'order_id' => $id,
+                    'exception' => $exception->getMessage(),
+                ]);
+            }
+        });
+    }
+
+    public function syncNewOrder(UniformOrder $order, bool $updatePayment = false): void
     {
         $master = GoogleSheetMaster::where('integration_key', self::MASTER_KEY)->first();
         if (! $master || empty($master->google_sheet_url)) {
@@ -70,10 +87,33 @@ class UniformOrderGoogleSheetService
         $existingCodes = $this->sheets()->spreadsheets_values
             ->get($spreadsheetId, self::SHEET_RANGE . '!B2:B')
             ->getValues() ?: [];
-        foreach ($existingCodes as $existingCode) {
+        $paymentUpdates = [];
+        foreach ($existingCodes as $index => $existingCode) {
             if (isset($existingCode[0]) && (string) $existingCode[0] === (string) $order->code) {
-                return;
+                if (! $updatePayment) {
+                    return;
+                }
+                $rowNumber = $index + 2;
+                $paymentUpdates[] = new Sheets\ValueRange([
+                    'range' => self::SHEET_RANGE . '!U' . $rowNumber . ':V' . $rowNumber,
+                    'values' => [[
+                        strtoupper($order->payment_status ?: 'UNPAID'),
+                        optional($order->payment_date)->format('d F Y H:i') ?: '-',
+                    ]],
+                ]);
             }
+        }
+
+        if ($paymentUpdates) {
+            $this->sheets()->spreadsheets_values->batchUpdate(
+                $spreadsheetId,
+                new Sheets\BatchUpdateValuesRequest([
+                    'valueInputOption' => 'RAW',
+                    'data' => $paymentUpdates,
+                ])
+            );
+
+            return;
         }
 
         $order->loadMissing(['branch', 'level', 'grade', 'details.product']);

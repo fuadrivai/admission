@@ -2,6 +2,8 @@
 
 namespace App\Services\Implement;
 
+use App\Google\EnrolmentGoogleSheetService;
+use App\Google\UniformOrderGoogleSheetService;
 use App\Mail\AdmissionEmail;
 use App\Models\EmailSetting;
 use App\Models\Enrolment;
@@ -106,6 +108,7 @@ class XenditCallBackImplement implements XenditCallBackService
             'payment_date' => $paidDate,
         ]);
         $enrolment->syncLifecycleStatusFromTransactions();
+        app(EnrolmentGoogleSheetService::class)->schedulePaymentSync($enrolment);
 
         $hasRequiredEnrolmentCharge = $transaction->details->contains(function ($detail) {
             return in_array($detail->type, ['enrolment', 'streaming_test'], true);
@@ -170,6 +173,7 @@ class XenditCallBackImplement implements XenditCallBackService
                     ->format('Y-m-d H:i:s')
                 : null,
         ]);
+        app(UniformOrderGoogleSheetService::class)->schedulePaymentSync($orderModel);
 
         if (in_array(strtoupper($data['status']), ['PAID', 'SETTLED'])) { 
             $level_name = Level::find($orderModel->level_id)->name ?? $orderModel->level_name ?? '-';

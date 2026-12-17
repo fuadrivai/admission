@@ -18,7 +18,7 @@ class EnrolmentGoogleSheetService
 {
     private const MASTER_KEY = 'enrolment';
     private const SHEET_NAME = 'Enrolments';
-    private const LAST_COLUMN = 'AS';
+    private const LAST_COLUMN = 'AT';
     private const OWNER_EMAIL = 'admission@mutiaraharapan.sch.id';
     private const EDITOR_EMAILS = [
         'admission_bangka@mutiaraharapan.sch.id',
@@ -39,8 +39,9 @@ class EnrolmentGoogleSheetService
         $this->ensureSheet($id);
 
         $export = new EnrolmentExport($enrolments);
-        $values = [$export->headings()[2]];
+        $values = [$this->headings($export)];
         foreach ($enrolments as $enrolment) {
+            $enrolment->loadMissing('transactions.details');
             $values[] = $this->row($export, $enrolment);
         }
 
@@ -62,10 +63,25 @@ class EnrolmentGoogleSheetService
 
     public function scheduleNewEnrolment(Enrolment $enrolment): void
     {
+        $this->scheduleSync($enrolment, false);
+    }
+
+    public function schedulePaymentSync(Enrolment $enrolment): void
+    {
+        $this->scheduleSync($enrolment, true);
+    }
+
+    private function scheduleSync(Enrolment $enrolment, bool $updatePayment): void
+    {
         $id = $enrolment->id;
-        DB::afterCommit(function () use ($id) {
+        DB::afterCommit(function () use ($id, $updatePayment) {
             try {
-                $this->syncNewEnrolment(Enrolment::findOrFail($id));
+                $enrolment = Enrolment::findOrFail($id);
+                if ($updatePayment) {
+                    $this->syncNewEnrolment($enrolment, true);
+                } else {
+                    $this->syncNewEnrolment($enrolment);
+                }
             } catch (\Throwable $exception) {
                 Log::error('Automatic Enrolment Google Sheets sync failed.', [
                     'enrolment_id' => $id,
@@ -75,11 +91,11 @@ class EnrolmentGoogleSheetService
         });
     }
 
-    public function syncNewEnrolment(Enrolment $enrolment): void
+    public function syncNewEnrolment(Enrolment $enrolment, bool $updatePayment = false): void
     {
         $master = GoogleSheetMaster::where('integration_key', self::MASTER_KEY)->first();
         if (! $master || empty($master->google_sheet_url)) {
-            $this->sync(Enrolment::with(['level', 'grade', 'initialPaymentTransaction'])
+            $this->sync(Enrolment::with(['level', 'grade', 'initialPaymentTransaction', 'transactions.details'])
                 ->whereNull('merged_into_enrolment_id')->orderByDesc('created_at')->get());
 
             return;
@@ -88,7 +104,8 @@ class EnrolmentGoogleSheetService
         $id = $this->parseSpreadsheetId($master->google_sheet_url);
         $this->ensureSheet($id);
         $export = new EnrolmentExport(collect());
-        $headings = $export->headings()[2];
+        $legacyHeadings = $export->headings()[2];
+        $headings = $this->headings($export);
         $header = $this->sheets()->spreadsheets_values
             ->get($id, self::SHEET_NAME . '!A1:' . self::LAST_COLUMN . '1')
             ->getValues() ?: [];
@@ -99,20 +116,53 @@ class EnrolmentGoogleSheetService
                 new Sheets\ValueRange(['values' => [$headings]]),
                 ['valueInputOption' => 'RAW']
             );
-        } elseif ($header[0] !== $headings) {
+        } elseif ($header[0] !== $headings && $header[0] !== $legacyHeadings) {
             throw new RuntimeException('The Google Sheet header does not match the Enrolment report.');
         }
 
         $codes = $this->sheets()->spreadsheets_values
             ->get($id, self::SHEET_NAME . '!B2:B')
             ->getValues() ?: [];
-        foreach ($codes as $code) {
+        $isLegacy = ! empty($header) && $header[0] === $legacyHeadings;
+        if ($isLegacy) {
+            $this->upgradePaymentColumns($id, $codes, $enrolment);
+        }
+        $matchingRows = [];
+        foreach ($codes as $index => $code) {
             if (isset($code[0]) && (string) $code[0] === (string) $enrolment->code) {
-                return;
+                if (! $updatePayment || $isLegacy) {
+                    return;
+                }
+                $matchingRows[] = $index + 2;
             }
         }
 
-        $enrolment->loadMissing(['level', 'grade', 'initialPaymentTransaction']);
+        if ($matchingRows) {
+            $enrolment->loadMissing(['initialPaymentTransaction', 'transactions.details']);
+            [$status, $paymentDate, $otherPayments] = $this->paymentValues($enrolment);
+            $updates = [];
+            foreach ($matchingRows as $rowNumber) {
+                $updates[] = new Sheets\ValueRange([
+                    'range' => self::SHEET_NAME . '!AM' . $rowNumber . ':AN' . $rowNumber,
+                    'values' => [[$status, $paymentDate]],
+                ]);
+                $updates[] = new Sheets\ValueRange([
+                    'range' => self::SHEET_NAME . '!AT' . $rowNumber,
+                    'values' => [[$otherPayments]],
+                ]);
+            }
+            $this->sheets()->spreadsheets_values->batchUpdate(
+                $id,
+                new Sheets\BatchUpdateValuesRequest([
+                    'valueInputOption' => 'RAW',
+                    'data' => $updates,
+                ])
+            );
+
+            return;
+        }
+
+        $enrolment->loadMissing(['level', 'grade', 'initialPaymentTransaction', 'transactions.details']);
         $row = $this->row($export, $enrolment);
         $row[0] = count($codes) + 1;
         $this->sheets()->spreadsheets_values->append(
@@ -128,7 +178,81 @@ class EnrolmentGoogleSheetService
         $record = clone $enrolment;
         $record->setRelation('prospect', null);
 
-        return $export->map($record);
+        $row = $export->map($record);
+        $row[] = $this->paymentValues($enrolment)[2];
+
+        return $row;
+    }
+
+    private function headings(EnrolmentExport $export): array
+    {
+        return array_merge($export->headings()[2], ['DP / Other Payments']);
+    }
+
+    private function paymentValues(Enrolment $enrolment): array
+    {
+        $initial = $enrolment->initialPaymentTransaction;
+        $otherPayments = $enrolment->transactions->sortBy('id')->map(function ($transaction) {
+            $types = $transaction->details->pluck('type')
+                ->filter(function ($type) {
+                    return $type && ! in_array($type, ['enrolment', 'streaming_test'], true);
+                })->unique()->values();
+            if ($types->isEmpty()) {
+                return null;
+            }
+
+            return ($transaction->invoice_id ?: '-') . ' (' . $types->implode(', ') . '): '
+                . strtoupper($transaction->payment_status ?: 'PENDING')
+                . ($transaction->payment_date ? ' - ' . $transaction->payment_date->format('d F Y H:i') : '');
+        })->filter()->implode('; ');
+
+        return [
+            optional($initial)->payment_status ?? '-',
+            $initial && $initial->payment_date ? $initial->payment_date->format('d F Y H:i') : '-',
+            $otherPayments ?: '-',
+        ];
+    }
+
+    private function upgradePaymentColumns(string $id, array $codes, Enrolment $current): void
+    {
+        $enrolments = collect();
+        $existingCodes = collect($codes)->pluck(0)->filter()->unique()->values();
+        foreach ($existingCodes->chunk(500) as $chunk) {
+            $enrolments = $enrolments->merge(
+                Enrolment::without(['branch', 'year'])
+                    ->with(['initialPaymentTransaction', 'transactions.details'])
+                    ->whereIn('code', $chunk->all())->get()
+            );
+        }
+        $current->loadMissing(['initialPaymentTransaction', 'transactions.details']);
+        $byCode = $enrolments->keyBy('code');
+        $byCode->put($current->code, $current);
+        $updates = [new Sheets\ValueRange([
+            'range' => self::SHEET_NAME . '!AT1',
+            'values' => [['DP / Other Payments']],
+        ])];
+
+        foreach ($codes as $index => $code) {
+            $enrolment = $byCode->get($code[0] ?? '');
+            if (! $enrolment) {
+                continue;
+            }
+            [$status, $date, $otherPayments] = $this->paymentValues($enrolment);
+            $rowNumber = $index + 2;
+            $updates[] = new Sheets\ValueRange([
+                'range' => self::SHEET_NAME . '!AM' . $rowNumber . ':AN' . $rowNumber,
+                'values' => [[$status, $date]],
+            ]);
+            $updates[] = new Sheets\ValueRange([
+                'range' => self::SHEET_NAME . '!AT' . $rowNumber,
+                'values' => [[$otherPayments]],
+            ]);
+        }
+
+        $this->sheets()->spreadsheets_values->batchUpdate(
+            $id,
+            new Sheets\BatchUpdateValuesRequest(['valueInputOption' => 'RAW', 'data' => $updates])
+        );
     }
 
     private function spreadsheetId(GoogleSheetMaster $master): string

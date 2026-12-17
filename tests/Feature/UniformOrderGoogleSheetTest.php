@@ -85,6 +85,49 @@ class UniformOrderGoogleSheetTest extends TestCase
         $this->service($values)->syncNewOrder($this->order());
     }
 
+    public function test_payment_update_changes_every_matching_item_row(): void
+    {
+        $values = Mockery::mock(SpreadsheetsValues::class);
+        $this->expectHeader($values);
+        $values->shouldReceive('get')->once()
+            ->with('sheet-id', "'Uniform Orders'!B2:B")
+            ->andReturn(new Sheets\ValueRange(['values' => [['UORD-NEW'], ['OTHER'], ['UORD-NEW']]]));
+        $values->shouldReceive('batchUpdate')->once()
+            ->with('sheet-id', Mockery::on(function ($request) {
+                $updates = $request->getData();
+
+                return count($updates) === 2
+                    && $updates[0]->getRange() === "'Uniform Orders'!U2:V2"
+                    && $updates[1]->getRange() === "'Uniform Orders'!U4:V4"
+                    && $updates[0]->getValues() === [['PAID', '17 December 2026 10:30']]
+                    && $updates[1]->getValues() === [['PAID', '17 December 2026 10:30']];
+            }));
+        $values->shouldNotReceive('append');
+
+        $order = $this->order();
+        $order->payment_status = 'PAID';
+        $order->payment_date = '2026-12-17 10:30:00';
+        $this->service($values)->syncNewOrder($order, true);
+    }
+
+    public function test_expired_payment_with_no_existing_row_is_appended(): void
+    {
+        $values = Mockery::mock(SpreadsheetsValues::class);
+        $this->expectHeader($values);
+        $values->shouldReceive('get')->once()
+            ->with('sheet-id', "'Uniform Orders'!B2:B")
+            ->andReturn(new Sheets\ValueRange(['values' => []]));
+        $values->shouldReceive('append')->once()
+            ->with('sheet-id', "'Uniform Orders'!A:W", Mockery::on(function ($range) {
+                return $range->getValues()[0][20] === 'EXPIRED'
+                    && $range->getValues()[0][21] === '-';
+            }), ['valueInputOption' => 'RAW', 'insertDataOption' => 'INSERT_ROWS']);
+        $order = $this->order();
+        $order->payment_status = 'EXPIRED';
+
+        $this->service($values)->syncNewOrder($order, true);
+    }
+
     public function test_empty_sheet_gets_a_header_before_the_order_is_appended(): void
     {
         $headings = (new UniformOrderExport(collect()))->headings()[3];

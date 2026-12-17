@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Exports\EnrolmentExport;
 use App\Google\EnrolmentGoogleSheetService;
 use App\Models\Enrolment;
+use App\Models\EnrolmentDetail;
+use App\Models\EnrolmentTransaction;
 use App\Models\GoogleSheetMaster;
 use App\Models\Prospects;
 use App\Models\User;
@@ -73,10 +75,10 @@ class EnrolmentGoogleSheetTest extends TestCase
         $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!B2:B')
             ->andReturn(new Sheets\ValueRange(['values' => [['OLD']]]));
         $values->shouldReceive('append')->once()
-            ->with('sheet-id', 'Enrolments!A:AS', Mockery::on(function ($range) {
+            ->with('sheet-id', 'Enrolments!A:AT', Mockery::on(function ($range) {
                 $rows = $range->getValues();
 
-                return count($rows) === 1 && count($rows[0]) === 45
+                return count($rows) === 1 && count($rows[0]) === 46
                     && $rows[0][0] === 2 && $rows[0][1] === 'NEW'
                     && $rows[0][15] === 'Student';
             }), ['valueInputOption' => 'RAW', 'insertDataOption' => 'INSERT_ROWS']);
@@ -94,7 +96,7 @@ class EnrolmentGoogleSheetTest extends TestCase
     {
         $orders = collect([$this->enrolment()]);
         $query = Mockery::mock(\Illuminate\Database\Eloquent\Builder::class);
-        $query->shouldReceive('with')->once()->with(['level', 'grade'])->andReturnSelf();
+        $query->shouldReceive('with')->once()->with(['level', 'grade', 'transactions.details'])->andReturnSelf();
         $query->shouldReceive('get')->once()->andReturn($orders);
         $enrolments = Mockery::mock(EnrolmentService::class);
         $enrolments->shouldReceive('search')->once()->with(Mockery::on(function ($request) {
@@ -120,13 +122,13 @@ class EnrolmentGoogleSheetTest extends TestCase
     {
         $values = Mockery::mock(SpreadsheetsValues::class);
         $values->shouldReceive('update')->once()
-            ->with('sheet-id', 'Enrolments!A1:AS2', Mockery::on(function ($range) {
+            ->with('sheet-id', 'Enrolments!A1:AT2', Mockery::on(function ($range) {
                 $rows = $range->getValues();
 
                 return count($rows) === 2 && $rows[1][1] === 'NEW' && $rows[1][15] === 'Student';
             }), ['valueInputOption' => 'RAW']);
         $values->shouldReceive('clear')->once()
-            ->with('sheet-id', 'Enrolments!A3:AS', Mockery::type(Sheets\ClearValuesRequest::class));
+            ->with('sheet-id', 'Enrolments!A3:AT', Mockery::type(Sheets\ClearValuesRequest::class));
 
         $service = $this->service($values, true);
         $permissions = Mockery::mock(Permissions::class);
@@ -164,6 +166,84 @@ class EnrolmentGoogleSheetTest extends TestCase
         $this->service($values)->syncNewEnrolment($this->enrolment());
     }
 
+    public function test_payment_updates_include_registration_and_each_other_transaction(): void
+    {
+        $values = Mockery::mock(SpreadsheetsValues::class);
+        $this->expectHeader($values);
+        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!B2:B')
+            ->andReturn(new Sheets\ValueRange(['values' => [['NEW']]]));
+        $values->shouldReceive('batchUpdate')->once()->with('sheet-id', Mockery::on(function ($request) {
+            $updates = $request->getData();
+
+            return count($updates) === 2
+                && $updates[0]->getRange() === 'Enrolments!AM2:AN2'
+                && $updates[0]->getValues() === [['PAID', '17 December 2026 10:30']]
+                && $updates[1]->getRange() === 'Enrolments!AT2'
+                && $updates[1]->getValues() === [['DP-1 (dp): EXPIRED; DP-2 (other): PAID - 17 December 2026 11:00']];
+        }));
+        $values->shouldNotReceive('append');
+
+        $enrolment = $this->enrolment();
+        $registration = (new EnrolmentTransaction())->forceFill([
+            'payment_status' => 'PAID', 'payment_date' => '2026-12-17 10:30:00',
+        ]);
+        $dp = (new EnrolmentTransaction())->forceFill([
+            'id' => 1, 'invoice_id' => 'DP-1', 'payment_status' => 'EXPIRED',
+        ]);
+        $dp->setRelation('details', collect([new EnrolmentDetail(['type' => 'dp'])]));
+        $other = (new EnrolmentTransaction())->forceFill([
+            'id' => 2, 'invoice_id' => 'DP-2', 'payment_status' => 'PAID',
+            'payment_date' => '2026-12-17 11:00:00',
+        ]);
+        $other->setRelation('details', collect([new EnrolmentDetail(['type' => 'other'])]));
+        $enrolment->setRelation('initialPaymentTransaction', $registration);
+        $enrolment->setRelation('transactions', collect([$dp, $other]));
+
+        $this->service($values)->syncNewEnrolment($enrolment, true);
+    }
+
+    public function test_legacy_sheet_is_upgraded_and_existing_payment_data_is_backfilled(): void
+    {
+        Schema::create('enrolment_transactions', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('enrolment_id');
+            $table->string('invoice_id');
+            $table->string('payment_status');
+            $table->timestamp('payment_date')->nullable();
+        });
+        Schema::create('enrolment_details', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('enrolment_transaction_id');
+            $table->string('type');
+        });
+        $old = Enrolment::create(['code' => 'OLD']);
+        DB::table('enrolment_transactions')->insert([
+            'id' => 1, 'enrolment_id' => $old->id, 'invoice_id' => 'DP-OLD', 'payment_status' => 'PENDING',
+        ]);
+        DB::table('enrolment_details')->insert([
+            'enrolment_transaction_id' => 1, 'type' => 'dp',
+        ]);
+
+        $values = Mockery::mock(SpreadsheetsValues::class);
+        $legacy = (new EnrolmentExport(collect()))->headings()[2];
+        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!A1:AT1')
+            ->andReturn(new Sheets\ValueRange(['values' => [$legacy]]));
+        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!B2:B')
+            ->andReturn(new Sheets\ValueRange(['values' => [['OLD'], ['NEW']]]));
+        $values->shouldReceive('batchUpdate')->once()->with('sheet-id', Mockery::on(function ($request) {
+            $updates = $request->getData();
+
+            return count($updates) === 5
+                && $updates[0]->getRange() === 'Enrolments!AT1'
+                && $updates[2]->getRange() === 'Enrolments!AT2'
+                && $updates[2]->getValues() === [['DP-OLD (dp): PENDING']]
+                && $updates[4]->getRange() === 'Enrolments!AT3';
+        }));
+        $values->shouldNotReceive('append');
+
+        $this->service($values)->syncNewEnrolment($this->enrolment(), true);
+    }
+
     public function test_missing_sheet_triggers_initial_sync(): void
     {
         GoogleSheetMaster::where('integration_key', 'enrolment')->delete();
@@ -178,7 +258,7 @@ class EnrolmentGoogleSheetTest extends TestCase
     public function test_unexpected_header_is_not_overwritten(): void
     {
         $values = Mockery::mock(SpreadsheetsValues::class);
-        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!A1:AS1')
+        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!A1:AT1')
             ->andReturn(new Sheets\ValueRange(['values' => [['Other report']]]));
         $values->shouldNotReceive('update');
         $values->shouldNotReceive('append');
@@ -220,8 +300,8 @@ class EnrolmentGoogleSheetTest extends TestCase
 
     private function expectHeader($values): void
     {
-        $headings = (new EnrolmentExport(collect()))->headings()[2];
-        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!A1:AS1')
+        $headings = array_merge((new EnrolmentExport(collect()))->headings()[2], ['DP / Other Payments']);
+        $values->shouldReceive('get')->once()->with('sheet-id', 'Enrolments!A1:AT1')
             ->andReturn(new Sheets\ValueRange(['values' => [$headings]]));
     }
 
@@ -256,6 +336,7 @@ class EnrolmentGoogleSheetTest extends TestCase
         foreach (['branch', 'level', 'grade', 'initialPaymentTransaction', 'prospect'] as $relation) {
             $enrolment->setRelation($relation, null);
         }
+        $enrolment->setRelation('transactions', collect());
 
         return $enrolment;
     }

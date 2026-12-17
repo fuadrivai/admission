@@ -65,7 +65,9 @@ The registrations page can create or sync an event spreadsheet. The Google servi
 
 The sync shares the spreadsheet as view-only with anyone, while the configured admission accounts and service account receive editor access. Because the spreadsheet contains registration data, anyone with its link can read that data.
 
-The **Setting → gSheet Master** page stores spreadsheet URLs for School Visit, Enrolment, Uniform, and Observation. School Visit sync is currently available; run `php artisan migrate` to create the master table. After connecting or creating the School Visit sheet, new and updated visits are appended or updated automatically.
+The **Setting → gSheet Master** page stores spreadsheet URLs for School Visit, Enrolment, Uniform, and Observation. After connecting or creating the School Visit sheet, new and updated visits are appended or updated automatically.
+
+The Uniform and Enrolment lists can also sync their current filters to Google Sheets. New records and Xendit payment-status callbacks are synced automatically; Enrolment lists DP and other transactions separately in the **DP / Other Payments** column. Existing Enrolment sheets are upgraded when an automatic sync next runs. Sync failures are logged and can be retried using the manual sync button.
 
 ## License
 

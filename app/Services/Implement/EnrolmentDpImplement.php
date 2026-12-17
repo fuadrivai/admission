@@ -462,6 +462,8 @@ class EnrolmentDpImplement implements EnrolmentDpService
             if ($created) {
                 if ($data['already_enrolment'] !== 'yes') {
                     app(EnrolmentGoogleSheetService::class)->scheduleNewEnrolment($transaction->enrolment);
+                } else {
+                    app(EnrolmentGoogleSheetService::class)->schedulePaymentSync($transaction->enrolment);
                 }
                 $this->sendInvoiceEmail($transaction);
             }

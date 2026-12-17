@@ -706,7 +706,7 @@ class EnrolmentController extends Controller
 
         try {
             $enrolments = $this->enrolmentService->search($request)
-                ->with(['level', 'grade'])->get();
+                ->with(['level', 'grade', 'transactions.details'])->get();
             $url = $googleSheet->sync($enrolments);
         } catch (\Exception $exception) {
             Log::error('Enrolment Google Sheets sync failed.', ['exception' => $exception->getMessage()]);
