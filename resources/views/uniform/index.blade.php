@@ -6,6 +6,12 @@
 
 @section('content-child')
     <section class="section">
+        @if ($errors->has('google_sheet'))
+            <div class="alert alert-danger">{{ $errors->first('google_sheet') }}</div>
+        @endif
+        @if (session('success'))
+            <div class="alert alert-success">{{ session('success') }}</div>
+        @endif
         <div class="card shadow-sm mb-3">
             <div class="card-body">
                 <p class="d-inline-flex gap-1 mb-2">
@@ -82,10 +88,26 @@
                     </div>
                     <div class="row mt-3">
                         <hr class="mb-3">
-                        <div class="col-md-12 text-center">
-                            <button onclick="download()" class="btn btn-sm btn-success fw-bold px-3" type="button">
-                                <i class="fa fa-download me-1"></i> Download Export
+                        <div class="col-md-12 d-flex flex-wrap justify-content-center align-items-center gap-2">
+                            <button onclick="download()" class="btn btn-sm btn-primary fw-bold px-3" type="button">
+                                <i class="fa fa-download me-1"></i> Export to Excel
                             </button>
+                            <form method="POST" action="{{ route('uniform.google-sheet') }}" id="uniform-sync-form">
+                                @csrf
+                                @foreach (['search', 'start_date', 'end_date', 'branch', 'level', 'product', 'grade', 'status'] as $filter)
+                                    <input type="hidden" name="{{ $filter }}" value="">
+                                @endforeach
+                                <button class="btn btn-sm btn-success fw-bold px-3" type="submit">
+                                    <i class="fa fa-cloud-upload me-1"></i> Sync Google Sheet
+                                </button>
+                            </form>
+                            @if (session('google_sheet_url') || $googleSheetUrl)
+                                <a class="btn btn-sm btn-outline-primary fw-bold px-3"
+                                    href="{{ session('google_sheet_url') ?: $googleSheetUrl }}"
+                                    target="_blank" rel="noopener noreferrer">
+                                    <i class="fa fa-table me-1"></i> Open Google Sheet
+                                </a>
+                            @endif
                         </div>
                     </div>
                 </div>
@@ -174,6 +196,22 @@
         let typingTimer;
 
         $(document).ready(function() {
+            $('#uniform-sync-form').on('submit', function() {
+                const filters = {
+                    search: $('#filter-name').val(),
+                    start_date: $('#filter-start-date').val(),
+                    end_date: $('#filter-end-date').val(),
+                    branch: $('#filter-branch').val(),
+                    level: $('#filter-level').val(),
+                    product: 'all',
+                    grade: $('#filter-grade').val(),
+                    status: $('#filter-status').val(),
+                };
+                Object.keys(filters).forEach(function(key) {
+                    $('#uniform-sync-form [name="' + key + '"]').val(filters[key]);
+                });
+            });
+
             getBranch();
 
             $('#filter-branch').on('change', function() {

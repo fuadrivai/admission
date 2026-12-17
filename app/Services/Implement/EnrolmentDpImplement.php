@@ -2,6 +2,7 @@
 
 namespace App\Services\Implement;
 
+use App\Google\EnrolmentGoogleSheetService;
 use App\Mail\AdmissionEmail;
 use App\Models\EmailSetting;
 use App\Models\RegistrationPlace;
@@ -459,6 +460,9 @@ class EnrolmentDpImplement implements EnrolmentDpService
             });
 
             if ($created) {
+                if ($data['already_enrolment'] !== 'yes') {
+                    app(EnrolmentGoogleSheetService::class)->scheduleNewEnrolment($transaction->enrolment);
+                }
                 $this->sendInvoiceEmail($transaction);
             }
 

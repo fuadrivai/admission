@@ -202,6 +202,7 @@ Route::group(['middleware' => 'prevent-back-history'], function () {
             Route::get('setting', [EnrolmentController::class, 'setting'])->name('enrolment-setting');
             Route::post('max-capacity', [EnrolmentController::class, 'postMax'])->name('post-max');
             Route::get('export', [EnrolmentController::class, 'export'])->name('export');
+            Route::post('google-sheet', [EnrolmentController::class, 'syncGoogleSheet'])->name('google-sheet');
             Route::get('{enrolment}/history', [EnrolmentController::class, 'history'])->name('history');
             Route::get('{enrolment}/edit-data', [EnrolmentController::class, 'editData'])->name('edit-data');
             Route::patch('{enrolment}/source-data', [EnrolmentController::class, 'updateSourceData'])->name('source-data.update');
@@ -212,6 +213,8 @@ Route::group(['middleware' => 'prevent-back-history'], function () {
             Route::get('setting', [UniformController::class, 'setting'])->name('uniform-setting');
             Route::get('export', [UniformController::class, 'export'])->name('export');
             Route::get('leaderboard', [UniformController::class, 'leaderboard'])->name('leaderboard');
+            Route::post('google-sheet', [UniformController::class, 'syncOrdersToGoogleSheet'])
+                ->name('google-sheet');
         
             // Master Product Routes
             Route::get('products/datatables', [UniformController::class, 'productDatatables'])->name('products.datatables');

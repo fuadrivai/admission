@@ -4,11 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Exports\EnrolmentExport;
 use App\Exports\EnrolmentReportExport;
+use App\Google\EnrolmentGoogleSheetService;
 use App\Models\AcademicYear;
 use App\Models\Branch;
 use App\Models\Enrolment;
 use App\Models\EnrolmentTransaction;
 use App\Models\Grade;
+use App\Models\GoogleSheetMaster;
 use App\Services\BranchService;
 use App\Services\EnrolmentService;
 use App\Services\ProspectService;
@@ -17,6 +19,7 @@ use Illuminate\Http\Request;
 use Yajra\DataTables\Utilities\Request as UtilitiesRequest;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use Maatwebsite\Excel\Facades\Excel;
 use function App\Helpers\expireXenditInvoice;
@@ -47,7 +50,12 @@ class EnrolmentController extends Controller
             return view('enrolment._list', compact('enrolments', 'summary'))->render();
         }
 
-        return view('enrolment.index', ["title" => "Enrolment", "enrolments" => $enrolments, "summary" => $summary]);
+        return view('enrolment.index', [
+            "title" => "Enrolment",
+            "enrolments" => $enrolments,
+            "summary" => $summary,
+            "googleSheetUrl" => GoogleSheetMaster::where('integration_key', 'enrolment')->value('google_sheet_url'),
+        ]);
     }
 
    public function datatables(UtilitiesRequest $request)
@@ -675,6 +683,42 @@ class EnrolmentController extends Controller
             'Enrolment_Report_' . $timestamps . '.xlsx',
             \Maatwebsite\Excel\Excel::XLSX
         );
+    }
+
+    public function syncGoogleSheet(Request $request, EnrolmentGoogleSheetService $googleSheet)
+    {
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:255'],
+            'start_date' => ['nullable', 'date_format:d F Y'],
+            'end_date' => ['nullable', 'date_format:d F Y'],
+            'branch' => ['nullable', 'string', 'max:30'],
+            'level' => ['nullable', 'string', 'max:30'],
+            'grade' => ['nullable', 'string', 'max:30'],
+            'status' => ['nullable', 'string', 'max:30'],
+            'enrolment_status' => ['nullable', 'string', 'max:30'],
+            'dp_status' => ['nullable', 'string', 'max:30'],
+            'source_data' => ['nullable', 'string', 'max:30'],
+            'data_from' => ['nullable', 'string', 'max:30'],
+            'regis_place' => ['nullable', 'string', 'max:30'],
+            'academic_year' => ['nullable', 'string', 'max:30'],
+            'archive' => ['nullable', 'string', 'max:30'],
+        ]);
+
+        try {
+            $enrolments = $this->enrolmentService->search($request)
+                ->with(['level', 'grade'])->get();
+            $url = $googleSheet->sync($enrolments);
+        } catch (\Exception $exception) {
+            Log::error('Enrolment Google Sheets sync failed.', ['exception' => $exception->getMessage()]);
+
+            return redirect()->route('enrolment.index', $filters)->withErrors([
+                'google_sheet' => 'Google Sheets sync failed. Check the application log and confirm Google API authorization.',
+            ]);
+        }
+
+        return redirect()->route('enrolment.index', $filters)
+            ->with('success', 'Enrolments synced to Google Sheets.')
+            ->with('google_sheet_url', $url);
     }
 
     public function history($id)

@@ -2,6 +2,7 @@
 
 namespace App\Services\Implement;
 
+use App\Google\EnrolmentGoogleSheetService;
 use App\Mail\AdmissionEmail;
 use App\Models\Branch;
 use App\Models\EmailSetting;
@@ -191,6 +192,7 @@ class EnrolmentImplement implements EnrolmentService
             return $enrolment;
         });
 
+        app(EnrolmentGoogleSheetService::class)->scheduleNewEnrolment($enrolment);
         $this->attachPaymentSummary($enrolment);
         $enrolment['subject'] = "Enrolment Payment of $enrolment->child_name - Mutiara Harapan Islamic School";
         $enrolment['template'] = 'email-template.enrolment-event';
@@ -314,6 +316,7 @@ class EnrolmentImplement implements EnrolmentService
             return $enrolment;
         });
 
+        app(EnrolmentGoogleSheetService::class)->scheduleNewEnrolment($enrolment);
         $this->attachPaymentSummary($enrolment);
         $enrolment['subject'] = "Enrolment Payment of $enrolment->child_name - Mutiara Harapan Islamic School";
         $enrolment['template'] = 'email-template.enrolment';

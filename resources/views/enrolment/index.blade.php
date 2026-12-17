@@ -86,6 +86,12 @@
 
 @section('content-child')
     <section class="section">
+        @if ($errors->any())
+            <div class="alert alert-danger">{{ $errors->first() }}</div>
+        @endif
+        @if (session('success'))
+            <div class="alert alert-success">{{ session('success') }}</div>
+        @endif
         <div class="card">
             <div class="card-body">
                 <p class="d-inline-flex gap-1">
@@ -242,10 +248,26 @@
                     </div>
                     <div class="row">
                         <hr>
-                        <div class="col-md-12 text-center">
-                            <button onclick="download()" class="btn btn-sm btn-success" type="submit">
-                                <i class="fa fa-download"></i> Download excel
+                        <div class="col-md-12 d-flex flex-wrap justify-content-center align-items-center gap-2">
+                            <button onclick="download()" class="btn btn-sm btn-primary" type="button">
+                                <i class="fa fa-download"></i> Export to Excel
                             </button>
+                            <form method="POST" action="{{ route('enrolment.google-sheet') }}" id="enrolment-sync-form">
+                                @csrf
+                                @foreach (['search', 'start_date', 'end_date', 'branch', 'level', 'grade', 'status', 'enrolment_status', 'dp_status', 'source_data', 'data_from', 'regis_place', 'academic_year', 'archive'] as $filter)
+                                    <input type="hidden" name="{{ $filter }}" value="">
+                                @endforeach
+                                <button class="btn btn-sm btn-success" type="submit">
+                                    <i class="fa fa-cloud-upload"></i> Sync Google Sheet
+                                </button>
+                            </form>
+                            @if (session('google_sheet_url') || $googleSheetUrl)
+                                <a class="btn btn-sm btn-outline-primary"
+                                    href="{{ session('google_sheet_url') ?: $googleSheetUrl }}"
+                                    target="_blank" rel="noopener noreferrer">
+                                    <i class="fa fa-table"></i> Open Google Sheet
+                                </a>
+                            @endif
                         </div>
                     </div>
                 </div>
@@ -363,14 +385,32 @@
 
 
 @section('content-script')
+    @php
+        $initialFilters = request()->only(['search', 'start_date', 'end_date', 'branch', 'level', 'grade', 'status', 'dp_status', 'source_data', 'data_from', 'regis_place', 'academic_year']);
+    @endphp
     <script src="/assets/extensions/moment/moment.js"></script>
     <script>
         let branches = [];
         let levels = [];
         let typingTimer;
+        const initialFilters = @json($initialFilters);
+        let restoringFilters = true;
         $(document).ready(function() {
-            getBranch()
-            academicYear()
+            $('#enrolment-sync-form').on('submit', function() {
+                const filters = enrolmentFilters();
+                Object.keys(filters).forEach(function(key) {
+                    $('#enrolment-sync-form [name="' + key + '"]').val(filters[key] || '');
+                });
+            });
+            $('#filter-name').val(initialFilters.search || '');
+            $('#filter-start-date').val(initialFilters.start_date || '');
+            $('#filter-end-date').val(initialFilters.end_date || '').prop('disabled', !initialFilters.start_date);
+            $('#filter-payment-status').val(initialFilters.status || 'all');
+            $('#filter-dp-status').val(initialFilters.dp_status || 'all');
+            $('#filter-source-data').val(initialFilters.source_data || 'all');
+            $('#filter-data-from').val(initialFilters.data_from || 'all');
+            $('#filter-regis-place').val(initialFilters.regis_place || 'all')
+                .prop('disabled', initialFilters.data_from !== 'custom_form');
             $('#filter-branch').on('change', function() {
                 let branchVal = $(this).val();
                 if (branchVal == "all") {
@@ -426,9 +466,11 @@
                 }, 400);
             });
 
-            $('#filter-level, #filter-branch, #filter-payment-status, #filter-enrolment-status, #filter-dp-status, #filter-source-data, #filter-ay, #filter-archive')
+            $('#filter-level, #filter-branch, #filter-grade, #filter-payment-status, #filter-enrolment-status, #filter-dp-status, #filter-source-data, #filter-ay, #filter-archive')
                 .on('change keyup', function() {
-                    loadEnrolments();
+                    if (!restoringFilters) {
+                        loadEnrolments();
+                    }
                 });
 
             $("#filter-data-from").on("change", function() {
@@ -643,6 +685,8 @@
                     }
                 });
             });
+            getBranch();
+            academicYear();
         });
 
 
@@ -659,7 +703,21 @@
                             <option value="${val.id}">${val.name}</option>
                         `);
                     });
+                    if (initialFilters.branch && $('#filter-branch option').filter(function() {
+                            return this.value === initialFilters.branch;
+                        }).length) {
+                        $('#filter-branch').val(initialFilters.branch);
+                    }
                     $("#filter-branch").trigger("change");
+                    if (initialFilters.level && $('#filter-level option').filter(function() {
+                            return this.value === initialFilters.level;
+                        }).length) {
+                        $('#filter-level').val(initialFilters.level).trigger('change');
+                    }
+                    if (initialFilters.grade) {
+                        $('#filter-grade').val(initialFilters.grade);
+                    }
+                    restoringFilters = false;
                 },
                 function(err) {
                     toastify(
@@ -667,6 +725,7 @@
                         err?.responseJSON?.message ?? "Please try again later",
                         "error"
                     );
+                    restoringFilters = false;
                 }
             );
         }
@@ -683,6 +742,9 @@
                             <option value="${val.id}">${val.name}</option>
                         `);
                     });
+                    if (initialFilters.academic_year) {
+                        $('#filter-ay').val(initialFilters.academic_year);
+                    }
                 },
                 function(err) {
                     toastify(
@@ -694,8 +756,8 @@
             );
         }
 
-        function download() {
-            const data = {
+        function enrolmentFilters() {
+            return {
                 search: $('#filter-name').val(),
                 start_date: $('#filter-start-date').val(),
                 end_date: $('#filter-end-date').val(),
@@ -712,7 +774,10 @@
                 archive: $('#filter-archive').val(),
             };
 
-            let queryString = new URLSearchParams(data).toString();
+        }
+
+        function download() {
+            let queryString = new URLSearchParams(enrolmentFilters()).toString();
             window.location.href = `/enrolment/export?${queryString}`;
         }
 

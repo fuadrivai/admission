@@ -3,10 +3,12 @@
 namespace App\Http\Controllers;
 
 use App\Exports\UniformOrderExport;
+use App\Google\UniformOrderGoogleSheetService;
 use App\Mail\AdmissionEmail;
 use App\Models\Branch;
 use App\Models\EmailSetting;
 use App\Models\Grade;
+use App\Models\GoogleSheetMaster;
 use App\Models\Level;
 use App\Models\UniformPrice;
 use App\Models\UniformProduct;
@@ -16,6 +18,7 @@ use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
@@ -31,7 +34,7 @@ class UniformController extends Controller
 
     public function open(Request $request)
     {
-        $query = UniformOrder::with(['branch', 'level', 'grade', 'details', 'pickupUser']);
+        $query = UniformOrder::with(['branch', 'level', 'grade', 'details.product', 'pickupUser']);
         
         if ($request->filled('search')) {
             $search = $request->search;
@@ -128,29 +131,88 @@ class UniformController extends Controller
 
     public function index(Request $request)
     {
+        $query = $this->uniformOrdersQuery($request);
+
+        $allOrders = (clone $query)->get();
+        $summary = [
+            'total'     => $allOrders->count(),
+            'pending'   => $allOrders->whereIn('payment_status', ['PENDING', 'UNPAID', 'pending', 'unpaid'])->count(),
+            'paid'      => $allOrders->whereIn('payment_status', ['PAID', 'paid', 'SETTLED', 'settled', 'COMPLETED', 'completed'])->count(),
+            'expired'   => $allOrders->whereIn('payment_status', ['EXPIRED', 'expired'])->count(),
+            'cancelled' => $allOrders->whereIn('payment_status', ['CANCEL', 'cancelled', 'CANCELLED'])->count(),
+        ];
+
+        $orders = $query->paginate($request->get('perpage', 10))->appends($request->query());
+
+        if ($request->ajax()) {
+            return view('uniform._list', compact('orders', 'summary'))->render();
+        }
+
+        return view('uniform.index', [
+            'title'   => 'Uniform Orders List',
+            'orders'  => $orders,
+            'summary' => $summary,
+            'googleSheetUrl' => GoogleSheetMaster::where('integration_key', 'uniform')
+                ->value('google_sheet_url'),
+        ]);
+    }
+
+    public function syncOrdersToGoogleSheet(
+        Request $request,
+        UniformOrderGoogleSheetService $googleSheet
+    ) {
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:150'],
+            'start_date' => ['nullable', 'date'],
+            'end_date' => ['nullable', 'date'],
+            'branch' => ['nullable', 'string', 'max:30'],
+            'level' => ['nullable', 'string', 'max:30'],
+            'product' => ['nullable', 'string', 'max:30'],
+            'grade' => ['nullable', 'string', 'max:30'],
+            'status' => ['nullable', 'in:all,PENDING,PAID,EXPIRED,CANCEL'],
+        ]);
+
+        try {
+            $url = $googleSheet->sync($this->uniformOrdersQuery($request)->get());
+        } catch (\Exception $exception) {
+            Log::error('Uniform orders Google Sheets sync failed.', [
+                'exception' => $exception->getMessage(),
+            ]);
+
+            return redirect()->route('uniform.index', $filters)
+                ->withErrors([
+                    'google_sheet' => 'Google Sheets sync failed. Check the application log and confirm Google API authorization.',
+                ]);
+        }
+
+        return redirect()->route('uniform.index', $filters)
+            ->with('success', 'Uniform orders synced to Google Sheets.')
+            ->with('google_sheet_url', $url);
+    }
+
+    private function uniformOrdersQuery(Request $request)
+    {
         $query = UniformOrder::with(['branch', 'level', 'grade', 'details', 'pickupUser']);
-         if (auth()->check() && auth()->user()->role == 'user') {
+        if (auth()->check() && auth()->user()->role == 'user') {
             $query->where('branch_id', auth()->user()->branch_id);
         }
         if ($request->filled('search')) {
             $search = $request->search;
             $query->where(function ($q) use ($search) {
                 $q->where('code', 'like', "%{$search}%")
-                  ->orWhere('student_name', 'like', "%{$search}%")
-                  ->orWhere('parent_name', 'like', "%{$search}%")
-                  ->orWhere('parent_email', 'like', "%{$search}%")
-                  ->orWhere('parent_phone', 'like', "%{$search}%");
+                    ->orWhere('student_name', 'like', "%{$search}%")
+                    ->orWhere('parent_name', 'like', "%{$search}%")
+                    ->orWhere('parent_email', 'like', "%{$search}%")
+                    ->orWhere('parent_phone', 'like', "%{$search}%");
             });
         }
 
         if ($request->filled('start_date')) {
-            $startDate = Carbon::parse($request->start_date)->startOfDay();
-            $query->where('created_at', '>=', $startDate);
+            $query->where('created_at', '>=', Carbon::parse($request->start_date)->startOfDay());
         }
 
         if ($request->filled('end_date')) {
-            $endDate = Carbon::parse($request->end_date)->endOfDay();
-            $query->where('created_at', '<=', $endDate);
+            $query->where('created_at', '<=', Carbon::parse($request->end_date)->endOfDay());
         }
 
         if ($request->filled('branch') && $request->branch !== 'all') {
@@ -175,28 +237,7 @@ class UniformController extends Controller
             $query->where('payment_status', $request->status);
         }
 
-        $query->orderBy('created_at', 'desc');
-
-        $allOrders = (clone $query)->get();
-        $summary = [
-            'total'     => $allOrders->count(),
-            'pending'   => $allOrders->whereIn('payment_status', ['PENDING', 'UNPAID', 'pending', 'unpaid'])->count(),
-            'paid'      => $allOrders->whereIn('payment_status', ['PAID', 'paid', 'SETTLED', 'settled', 'COMPLETED', 'completed'])->count(),
-            'expired'   => $allOrders->whereIn('payment_status', ['EXPIRED', 'expired'])->count(),
-            'cancelled' => $allOrders->whereIn('payment_status', ['CANCEL', 'cancelled', 'CANCELLED'])->count(),
-        ];
-
-        $orders = $query->paginate($request->get('perpage', 10))->appends($request->query());
-
-        if ($request->ajax()) {
-            return view('uniform._list', compact('orders', 'summary'))->render();
-        }
-
-        return view('uniform.index', [
-            'title'   => 'Uniform Orders List',
-            'orders'  => $orders,
-            'summary' => $summary,
-        ]);
+        return $query->orderBy('created_at', 'desc');
     }
 
     public function export(Request $request)
@@ -787,6 +828,15 @@ class UniformController extends Controller
         foreach ($orderDetailsData as $detail) {
             $detail['uniform_order_id'] = $order->id;
             UniformOrderDetail::create($detail);
+        }
+
+        try {
+            app(UniformOrderGoogleSheetService::class)->syncNewOrder($order);
+        } catch (\Throwable $exception) {
+            Log::error('Automatic Uniform order Google Sheets sync failed.', [
+                'order_id' => $order->id,
+                'exception' => $exception->getMessage(),
+            ]);
         }
 
         $order['subject'] = "Uniform Payment of $order->student_name - Mutiara Harapan Islamic School";
